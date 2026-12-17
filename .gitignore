@@ -17,3 +17,6 @@ target/
 # Local diagnostic and smoke-test output
 *.log
 /.smoke-output/
+
+# Third-party reference repos (cloned locally, not committed)
+external/

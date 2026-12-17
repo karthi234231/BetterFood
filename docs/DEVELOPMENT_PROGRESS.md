@@ -294,6 +294,16 @@ Synthetic Windows benchmark. Each size ran sequentially in a fresh process with 
 
 ### Phase 3A.5.1–3A.5.2 — Workspace and technology assessment
 
+### External Folder Integration Note (2026-12-17)
+The `external/` folder contains standalone supporting projects that are **NOT directly linked** to the main frontend/backend:
+
+- `ingredients_parser/` - Independent FastAPI+HTML microservice (ports 8000/3000). Has its own Terraform AWS deployment config. Not integrated into main app flow.
+- `nutrisight/` - Small nutrition documentation folder
+- `open-recipe-corpus/` - Recipe dataset repository
+- `openfoodfacts-ai/` - Empty/placeholder directory
+
+**Integration status**: These are evaluated as potential future enhancements but do not affect current core functionality. The main app flow remains: Frontend (React/Vite) → Backend (Spring Boot) → ai-service (FastAPI). No external services are currently called from the main application routes.
+
 - [x] Verified branch and base `f1b92ad2ffe4dc9a944db584dff80e41afe1056e`. NumPy 2.2.6 is installed. Pillow and OpenCV are absent. `pip check` passed, and all 83 Python tests passed with the existing Starlette test-client deprecation warning.
 - [x] Prepared empty product, annotation and rights JSONL templates and a header-only collection CSV. The collection guide describes about 40 distinct products, roughly three photos per product, original-byte retention, permission tracking and reviewer checks. No product records or real data were created.
 - [ ] Workspace creation at `C:\Users\jaswa\Documents\Jashu\FoodWise-AI-Evaluation` is blocked. The path is outside the immediate FoodWise AI checkout, but Git discovers an enclosing `C:\.git` and refuses to inspect it because of ownership. No workspace directory or photograph was created there. Confirm a location outside Git before collection. The planned `raw/{english,telugu,hindi,mixed}`, `annotations`, `manifests`, `splits`, `derived` and `results` layout remains documented.
@@ -620,3 +630,10 @@ Confirm Temurin 17.0.21.1+2 and the exact runtime directory in Wrapper output. F
 
 - Verified the official Noble image index, amd64 manifest and configuration digests, and authenticated the three snapshot `InRelease` signatures using Ubuntu's 2018 archive signing key. No Linux package manager or container engine is available locally, and WSL is absent.
 - Prepared a manual resolver for snapshot `20261216T000000Z`. It simulates the reviewed package pins in the digest-pinned base and matches the effective package set against signed archive indexes. Hosted dispatch, evidence collection, full vulnerability review and approval of the resulting dependency lock remain pending. See the [resolution and provisioning plan](OCR_LINUX_PREFLIGHT.md#pinned-noble-resolution).
+
+### Public barcode lookup — 16 December 2026
+
+- [x] Added the public `GET /api/food/barcode/{barcode}` route. It validates 8–14 digits, calls Open Food Facts v2 through a dedicated Spring client with the required User-Agent, and returns the existing envelope with explicit `openfoodfacts` provenance, source URL and uncertainty notes. No secrets, accounts, database access or new dependencies were added.
+- [x] Mapped HTTP 404 and `status: 0` to an explicit `found: false` result; invalid input to 422; upstream failures to 503; and upstream deadlines to 504 through the existing structured error envelope. Community-maintained data remains separate from label confirmation.
+- [x] Covered endpoint success, not found, invalid barcode, unavailable and timeout with a mocked client, plus stub-server client tests for headers, field selection, mapping, HTTP 404 and upstream errors. The offline wrapper run stopped before tests because the Surefire plugin jar was absent from the local cache. The fallback online wrapper run passed with 32 tests, zero failures, zero errors and zero skipped.
+- [ ] Live Open Food Facts lookup and attribution review remain pending. No real external product lookup was made during this batch.

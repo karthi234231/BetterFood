@@ -1,10 +1,13 @@
 import asyncio
 import json
+import os
 import re
+import base64
 from decimal import Decimal
 from typing import Literal
 from uuid import UUID, uuid4
 
+from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -12,15 +15,19 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartParser
 from starlette.requests import ClientDisconnect
+import httpx
 
 from analysis import analyze_label
 from ingredients.parser import MAX_TEXT_LENGTH
 from nutrition import ConsumptionQuantity
 from nutrition.consumption import MAX_MASS_OR_VOLUME, MAX_PACKET_OR_SERVING_COUNT
+from recommendations import suggest_alternatives
 from schemas import (
     Envelope, ErrorDetail, ErrorEnvelope, ExtractedField, FieldError,
     Health, Page, Readiness, ScanMetadata, ScanResult, Warning,
 )
+
+load_dotenv()  # Reads ai-service/.env (GEMINI_API_KEY) when present.
 
 MAX_IMAGE = 5 * 1024 * 1024
 MAX_REQUEST = 16 * 1024 * 1024
@@ -33,6 +40,15 @@ text_admission = asyncio.Semaphore(2)
 # Keep this bounded fixture endpoint entirely in memory.
 MultiPartParser.spool_max_size = MAX_REQUEST
 MEDIA_SIGNATURES = {"image/webp": b"RIFF", "image/jpeg": b"\xff\xd8\xff", "image/png": b"\x89PNG\r\n\x1a\n"}
+
+# Gemini AI configuration. The key stays in ai-service/.env (GEMINI_API_KEY=...).
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.0-flash").strip() or "gemini-2.0-flash"
+GEMINI_URL = (
+    "https://generativelanguage.googleapis.com/v1beta/models/"
+    f"{GEMINI_MODEL}:generateContent"
+)
+GEMINI_TIMEOUT = float(os.environ.get("GEMINI_TIMEOUT", "20"))
 
 app = FastAPI(title="FoodWise AI private service", version="1.0.0")
 
@@ -189,7 +205,8 @@ async def live(request: Request):
 @app.get("/health/ready", response_model=Envelope[Readiness])
 async def ready(request: Request):
     return envelope(request, Readiness(status="ready", capabilities={
-        "ocr": "ready", "realOcr": "disabled", "freshness": "disabled", "weather": "disabled",
+        "ocr": "ready", "realOcr": "gemini" if GEMINI_API_KEY else "disabled",
+        "freshness": "disabled", "weather": "disabled",
     }))
 
 
@@ -259,7 +276,61 @@ async def validate_parts(form):
         prefix = await image.read(12)
         if not prefix.startswith(signature) or (image.content_type == "image/webp" and prefix[8:12] != b"WEBP"):
             raise ApiError(415, "UNSUPPORTED_IMAGE_TYPE", "ocr.unsupportedImage")
-    return len(images)
+    return images
+
+
+GEMINI_PROMPT = (
+    "You read packaged food labels. Extract from this label photo and answer with ONLY a JSON "
+    "object, no markdown fences, using these keys: "
+    '"productName" (string or null), "rawText" (all printed text you can read, as one string), '
+    '"ingredientsText" (the ingredients list verbatim, or null), '
+    '"allergensText" (allergen declarations verbatim, or null). '
+    "Keep original language and spelling. If the image is not a readable food label, return "
+    '{"productName": null, "rawText": "", "ingredientsText": null, "allergensText": null}.'
+)
+
+
+def gemini_extract_sync(image_bytes: bytes, mime_type: str) -> dict | None:
+    """Call Gemini Vision to read a label image. Returns None when unavailable."""
+    if not GEMINI_API_KEY:
+        return None
+    payload = {
+        "contents": [{
+            "parts": [
+                {"text": GEMINI_PROMPT},
+                {"inline_data": {"mime_type": mime_type, "data": base64.b64encode(image_bytes).decode("ascii")}},
+            ],
+        }],
+        "generationConfig": {"temperature": 0.1, "maxOutputTokens": 2048, "responseMimeType": "application/json"},
+    }
+    try:
+        response = httpx.post(GEMINI_URL, params={"key": GEMINI_API_KEY}, json=payload,
+                              timeout=GEMINI_TIMEOUT,
+                              headers={"Accept": "application/json", "Content-Type": "application/json"})
+        if response.status_code != 200:
+            return None
+        body = response.json()
+        parts = body.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+        text = "".join(part.get("text", "") for part in parts).strip()
+        if not text:
+            return None
+        # Tolerate accidental markdown fences around the JSON.
+        text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text).strip()
+        parsed = json.loads(text)
+        if not isinstance(parsed, dict):
+            return None
+    except (httpx.HTTPError, ValueError, KeyError, IndexError):
+        return None
+    return {
+        "productName": _clean_text(parsed.get("productName")),
+        "rawText": _clean_text(parsed.get("rawText")) or "",
+        "ingredientsText": _clean_text(parsed.get("ingredientsText")),
+        "allergensText": _clean_text(parsed.get("allergensText")),
+    }
+
+
+def _clean_text(value):
+    return value.strip() if isinstance(value, str) and value.strip() else None
 
 
 @app.post(
@@ -277,17 +348,55 @@ async def validate_parts(form):
 async def scan(request: Request):
     form = await read_parts(request)
     try:
-        count = await validate_parts(form)
+        uploads = await validate_parts(form)
     finally:
         await form.close()
 
-    # This fixture is constant and independent of the uploaded image content.
-    fixture = ScanResult(
-        status="review_required",
-        pages=[Page(imageIndex=index, rawText="MOCK FIXTURE · Example snack",
-                    qualityIssues=[]) for index in range(count)],
-        fields=[ExtractedField(path="/label/productName", rawText="Example snack",
-                               value="Example snack", confidence=None, imageIndex=0, bounds=None,
-                               requiresConfirmation=True)],
-    )
-    return envelope(request, fixture, [Warning(code="MOCK_OCR", messageKey="ocr.mockResult")])
+    pages = []
+    fields = []
+    gemini_used = False
+    if GEMINI_API_KEY:
+        for index, image in enumerate(uploads):
+            image_bytes = await image.read()
+            await image.close()
+            extraction = await run_in_threadpool(gemini_extract_sync, image_bytes, image.content_type)
+            if extraction is None:
+                continue
+            gemini_used = True
+            pages.append(Page(imageIndex=index, rawText=extraction["rawText"], qualityIssues=[]))
+            if extraction["productName"]:
+                fields.append(ExtractedField(path="/label/productName", rawText=extraction["productName"],
+                                             value=extraction["productName"], confidence=None,
+                                             imageIndex=index, bounds=None, requiresConfirmation=True))
+            if extraction["ingredientsText"]:
+                fields.append(ExtractedField(path="/label/ingredients", rawText=extraction["ingredientsText"],
+                                             value=extraction["ingredientsText"], confidence=None,
+                                             imageIndex=index, bounds=None, requiresConfirmation=True))
+            if extraction["allergensText"]:
+                fields.append(ExtractedField(path="/label/allergens", rawText=extraction["allergensText"],
+                                             value=extraction["allergensText"], confidence=None,
+                                             imageIndex=index, bounds=None, requiresConfirmation=True))
+
+    if not gemini_used:
+        # Explicit mock fixture, independent of uploaded image content. Clearly labeled.
+        count = len(uploads)
+        pages = [Page(imageIndex=index, rawText="MOCK FIXTURE · Example snack", qualityIssues=[])
+                 for index in range(count)]
+        fields = [ExtractedField(path="/label/productName", rawText="Example snack",
+                                 value="Example snack", confidence=None, imageIndex=0, bounds=None,
+                                 requiresConfirmation=True)]
+
+    warnings = ([Warning(code="GEMINI_OCR", messageKey="ocr.geminiResult")] if gemini_used
+                else [Warning(code="MOCK_OCR", messageKey="ocr.mockResult")])
+    result = ScanResult(status="review_required", mock=not gemini_used,
+                        messageKey="ocr.geminiResult" if gemini_used else "ocr.mockResult",
+                        pages=pages, fields=fields)
+    return envelope(request, result, warnings)
+
+
+@app.get("/internal/v1/alternatives", response_model=Envelope[dict])
+async def alternatives(request: Request, category: str | None = None, query: str | None = None):
+    if (category and len(category) > 80) or (query and len(query) > 120):
+        raise ApiError(422, "INVALID_INPUT", "errors.invalidInput")
+    result = suggest_alternatives(category=category, query=query)
+    return envelope(request, result, [Warning(code="GENERAL_GUIDANCE", messageKey="food.alternatives.guidance")])
